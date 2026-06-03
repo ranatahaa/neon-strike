@@ -1,0 +1,1642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>NEON STRIKE</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #050010;
+    color: #e0f8ff;
+    font-family: "Courier New", monospace;
+    width: 100%;
+    height: 100%;
+    -webkit-user-select: none;
+    user-select: none;
+    cursor: crosshair;
+  }
+  canvas {
+    display: block;
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ====================================================================
+  // CANVAS + DPR SETUP
+  // ====================================================================
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let W = 0, H = 0, DPR = 1;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ====================================================================
+  // INPUT
+  // ====================================================================
+  const keys = Object.create(null);
+  const mouse = { x: W / 2, y: H / 2, down: false };
+
+  window.addEventListener('keydown', e => {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key === 'Shift') keys['shift'] = true;
+    if ([' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) e.preventDefault();
+  });
+  window.addEventListener('keyup', e => {
+    keys[e.key.toLowerCase()] = false;
+    if (e.key === 'Shift') keys['shift'] = false;
+  });
+  canvas.addEventListener('mousemove', e => {
+    mouse.x = e.clientX;
+    mouse.y = e.clientY;
+  });
+  canvas.addEventListener('mousedown', e => {
+    if (e.button === 0) mouse.down = true;
+    if (e.button === 2) requestDash();
+    handleClick();
+  });
+  canvas.addEventListener('mouseup', e => {
+    if (e.button === 0) mouse.down = false;
+  });
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  // ====================================================================
+  // AUDIO (procedural Web Audio)
+  // ====================================================================
+  let audio = null;
+  let masterGain = null;
+
+  function initAudio() {
+    if (audio) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      audio = new Ctx();
+      masterGain = audio.createGain();
+      masterGain.gain.value = 0.45;
+      masterGain.connect(audio.destination);
+    } catch (e) {
+      audio = null;
+    }
+  }
+
+  function envelope(node, gainVal, attack, hold, release, t0) {
+    const t = t0 || audio.currentTime;
+    node.gain.cancelScheduledValues(t);
+    node.gain.setValueAtTime(0.0001, t);
+    node.gain.exponentialRampToValueAtTime(gainVal, t + attack);
+    node.gain.setValueAtTime(gainVal, t + attack + hold);
+    node.gain.exponentialRampToValueAtTime(0.0001, t + attack + hold + release);
+  }
+
+  function sfxShoot() {
+    if (!audio) return;
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const g = audio.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(1100, t);
+    osc.frequency.exponentialRampToValueAtTime(280, t + 0.08);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.13, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+    osc.connect(g).connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.1);
+  }
+
+  function sfxHit() {
+    if (!audio) return;
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const g = audio.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(220, t);
+    osc.frequency.exponentialRampToValueAtTime(110, t + 0.08);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.12, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
+    osc.connect(g).connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.11);
+  }
+
+  function noiseBuffer(duration) {
+    const length = Math.floor(audio.sampleRate * duration);
+    const buf = audio.createBuffer(1, length, audio.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < length; i++) d[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+
+  function sfxKill(big) {
+    if (!audio) return;
+    const t = audio.currentTime;
+    const dur = big ? 0.35 : 0.18;
+    const src = audio.createBufferSource();
+    src.buffer = noiseBuffer(dur);
+    const filt = audio.createBiquadFilter();
+    filt.type = 'lowpass';
+    filt.frequency.setValueAtTime(big ? 700 : 1500, t);
+    filt.frequency.exponentialRampToValueAtTime(big ? 80 : 200, t + dur);
+    const g = audio.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(big ? 0.35 : 0.22, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(filt).connect(g).connect(masterGain);
+    src.start(t);
+
+    const osc = audio.createOscillator();
+    const og = audio.createGain();
+    osc.type = big ? 'sine' : 'triangle';
+    osc.frequency.setValueAtTime(big ? 90 : 220, t);
+    osc.frequency.exponentialRampToValueAtTime(big ? 40 : 100, t + dur);
+    og.gain.setValueAtTime(0.0001, t);
+    og.gain.exponentialRampToValueAtTime(big ? 0.3 : 0.15, t + 0.01);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(og).connect(masterGain);
+    osc.start(t);
+    osc.stop(t + dur);
+  }
+
+  function sfxHurt() {
+    if (!audio) return;
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const og = audio.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(380, t);
+    osc.frequency.exponentialRampToValueAtTime(80, t + 0.3);
+    og.gain.setValueAtTime(0.0001, t);
+    og.gain.exponentialRampToValueAtTime(0.3, t + 0.01);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 0.32);
+    osc.connect(og).connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.33);
+
+    const src = audio.createBufferSource();
+    src.buffer = noiseBuffer(0.25);
+    const filt = audio.createBiquadFilter();
+    filt.type = 'bandpass';
+    filt.frequency.value = 800;
+    const g = audio.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.2, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.25);
+    src.connect(filt).connect(g).connect(masterGain);
+    src.start(t);
+  }
+
+  function sfxDash() {
+    if (!audio) return;
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const g = audio.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(280, t);
+    osc.frequency.exponentialRampToValueAtTime(900, t + 0.15);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.18, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+    osc.connect(g).connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.2);
+  }
+
+  function sfxWave() {
+    if (!audio) return;
+    const t = audio.currentTime;
+    [[440, 0], [660, 0.12]].forEach(([f, off]) => {
+      const osc = audio.createOscillator();
+      const g = audio.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, t + off);
+      g.gain.setValueAtTime(0.0001, t + off);
+      g.gain.exponentialRampToValueAtTime(0.22, t + off + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + off + 0.25);
+      osc.connect(g).connect(masterGain);
+      osc.start(t + off);
+      osc.stop(t + off + 0.27);
+    });
+  }
+
+  function sfxPickup() {
+    if (!audio) return;
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const g = audio.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, t);
+    osc.frequency.exponentialRampToValueAtTime(1760, t + 0.08);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.2, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
+    osc.connect(g).connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.11);
+  }
+
+  function sfxEnemyShoot() {
+    if (!audio) return;
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const g = audio.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(420, t);
+    osc.frequency.exponentialRampToValueAtTime(180, t + 0.1);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.06, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+    osc.connect(g).connect(masterGain);
+    osc.start(t);
+    osc.stop(t + 0.13);
+  }
+
+  // ====================================================================
+  // UTILS
+  // ====================================================================
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const randi = (a, b) => Math.floor(rand(a, b));
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const TAU = Math.PI * 2;
+
+  // ====================================================================
+  // GAME STATE
+  // ====================================================================
+  const STATE = { TITLE: 0, PLAYING: 1, GAMEOVER: 2 };
+  let gameState = STATE.TITLE;
+
+  let player, bullets, enemies, enemyBullets, particles, pickups, stars;
+  let wave, score, displayScore, combo, comboTimer, hitstop, shake, shakeX, shakeY;
+  let waveAnnounceTimer, waveAnnounceText;
+  let spawnQueue, waveActive, betweenWaveTimer;
+  let titleTime = 0, gameOverTime = 0;
+  let frameTime = 0;
+
+  function makePlayer() {
+    return {
+      x: W / 2,
+      y: H / 2,
+      vx: 0, vy: 0,
+      r: 12,
+      hp: 5,
+      maxHp: 5,
+      angle: 0,
+      fireCooldown: 0,
+      dashCooldown: 0,
+      dashTime: 0,
+      iframes: 0,
+      hurtFlash: 0,
+      trail: [],
+      moveDir: { x: 0, y: 0 }
+    };
+  }
+
+  function resetGame() {
+    player = makePlayer();
+    bullets = [];
+    enemies = [];
+    enemyBullets = [];
+    particles = [];
+    pickups = [];
+    stars = [];
+    for (let i = 0; i < 120; i++) {
+      stars.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        z: Math.random() * 0.7 + 0.3,
+        size: Math.random() * 1.4 + 0.4,
+        hue: Math.random() < 0.5 ? 190 : 300
+      });
+    }
+    wave = 0;
+    score = 0;
+    displayScore = 0;
+    combo = 0;
+    comboTimer = 0;
+    hitstop = 0;
+    shake = 0;
+    shakeX = 0;
+    shakeY = 0;
+    waveAnnounceTimer = 0;
+    waveAnnounceText = '';
+    spawnQueue = [];
+    waveActive = false;
+    betweenWaveTimer = 1.2;
+  }
+
+  // ====================================================================
+  // CLICK HANDLING
+  // ====================================================================
+  function handleClick() {
+    initAudio();
+    if (gameState === STATE.TITLE) {
+      resetGame();
+      gameState = STATE.PLAYING;
+      betweenWaveTimer = 1.5;
+    } else if (gameState === STATE.GAMEOVER && gameOverTime > 0.8) {
+      resetGame();
+      gameState = STATE.PLAYING;
+      betweenWaveTimer = 1.5;
+    }
+  }
+
+  // ====================================================================
+  // WAVES
+  // ====================================================================
+  function startWave(n) {
+    wave = n;
+    waveAnnounceText = 'WAVE ' + n;
+    waveAnnounceTimer = 2.5;
+    sfxWave();
+    spawnQueue = [];
+
+    // Composition scales with wave
+    const grunts = 4 + n * 2;
+    const speeders = Math.max(0, n - 1) * 2;
+    const tanks = Math.floor((n - 1) / 2);
+    const shooters = Math.max(0, n - 2) * 1;
+
+    for (let i = 0; i < grunts; i++) spawnQueue.push({ t: i * 0.4, type: 'grunt' });
+    for (let i = 0; i < speeders; i++) spawnQueue.push({ t: 2 + i * 0.5, type: 'speeder' });
+    for (let i = 0; i < tanks; i++) spawnQueue.push({ t: 4 + i * 1.2, type: 'tank' });
+    for (let i = 0; i < shooters; i++) spawnQueue.push({ t: 3 + i * 0.7, type: 'shooter' });
+
+    spawnQueue.sort((a, b) => a.t - b.t);
+    waveActive = true;
+  }
+
+  function spawnPosOffscreen() {
+    const side = randi(0, 4);
+    const margin = 60;
+    if (side === 0) return { x: rand(0, W), y: -margin };
+    if (side === 1) return { x: W + margin, y: rand(0, H) };
+    if (side === 2) return { x: rand(0, W), y: H + margin };
+    return { x: -margin, y: rand(0, H) };
+  }
+
+  function spawnEnemy(type) {
+    const p = spawnPosOffscreen();
+    const base = { x: p.x, y: p.y, vx: 0, vy: 0, hurtFlash: 0, knockX: 0, knockY: 0, spawnGlow: 1 };
+    if (type === 'grunt') {
+      return Object.assign(base, {
+        type: 'grunt', r: 14, hp: 2, maxHp: 2, speed: 70, color: '#ff3060',
+        score: 10, dmg: 1
+      });
+    }
+    if (type === 'speeder') {
+      return Object.assign(base, {
+        type: 'speeder', r: 11, hp: 1, maxHp: 1, speed: 145, color: '#ffe040',
+        score: 15, dmg: 1, angle: 0
+      });
+    }
+    if (type === 'tank') {
+      return Object.assign(base, {
+        type: 'tank', r: 26, hp: 10, maxHp: 10, speed: 38, color: '#ff40d0',
+        score: 60, dmg: 2, angle: 0
+      });
+    }
+    if (type === 'shooter') {
+      return Object.assign(base, {
+        type: 'shooter', r: 14, hp: 3, maxHp: 3, speed: 50, color: '#9a4cff',
+        score: 25, dmg: 1, fireTimer: rand(0.6, 1.4), keepDist: 280, angle: 0
+      });
+    }
+  }
+
+  // ====================================================================
+  // SHOOTING
+  // ====================================================================
+  function fireBullet() {
+    const ang = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+    const sp = 720;
+    const m = 18;
+    bullets.push({
+      x: player.x + Math.cos(ang) * m,
+      y: player.y + Math.sin(ang) * m,
+      vx: Math.cos(ang) * sp,
+      vy: Math.sin(ang) * sp,
+      life: 1.0,
+      trail: []
+    });
+    // Recoil
+    player.vx -= Math.cos(ang) * 40;
+    player.vy -= Math.sin(ang) * 40;
+    // Muzzle flash particles
+    for (let i = 0; i < 5; i++) {
+      const a = ang + rand(-0.3, 0.3);
+      const v = rand(120, 280);
+      particles.push({
+        x: player.x + Math.cos(ang) * m,
+        y: player.y + Math.sin(ang) * m,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v,
+        life: rand(0.08, 0.2),
+        maxLife: 0.2,
+        size: rand(1.5, 3),
+        color: '#ffec88',
+        glow: 12
+      });
+    }
+    addShake(2);
+    sfxShoot();
+  }
+
+  function requestDash() {
+    if (gameState !== STATE.PLAYING) return;
+    if (player.dashCooldown > 0) return;
+    let dx = 0, dy = 0;
+    if (keys['w'] || keys['arrowup']) dy -= 1;
+    if (keys['s'] || keys['arrowdown']) dy += 1;
+    if (keys['a'] || keys['arrowleft']) dx -= 1;
+    if (keys['d'] || keys['arrowright']) dx += 1;
+    if (dx === 0 && dy === 0) {
+      // dash toward cursor
+      const a = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+      dx = Math.cos(a);
+      dy = Math.sin(a);
+    } else {
+      const m = Math.hypot(dx, dy);
+      dx /= m; dy /= m;
+    }
+    const dashSpeed = 900;
+    player.vx = dx * dashSpeed;
+    player.vy = dy * dashSpeed;
+    player.dashTime = 0.18;
+    player.dashCooldown = 0.7;
+    player.iframes = Math.max(player.iframes, 0.25);
+    sfxDash();
+    addShake(3);
+  }
+
+  // ====================================================================
+  // PARTICLES + EFFECTS
+  // ====================================================================
+  function addShake(amt) { shake = Math.min(shake + amt, 30); }
+  function addHitstop(t) { hitstop = Math.max(hitstop, t); }
+
+  function spawnImpact(x, y, dirAngle) {
+    for (let i = 0; i < 9; i++) {
+      const a = dirAngle + Math.PI + rand(-0.6, 0.6);
+      const v = rand(140, 360);
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v,
+        life: rand(0.15, 0.32),
+        maxLife: 0.32,
+        size: rand(1.5, 3),
+        color: Math.random() < 0.5 ? '#fff8b0' : '#ffffff',
+        glow: 10
+      });
+    }
+  }
+
+  function spawnDeath(x, y, color, big) {
+    const n = big ? 36 : 18;
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, TAU);
+      const v = rand(80, big ? 480 : 340);
+      const t = rand(0.4, big ? 1.0 : 0.7);
+      const pick = Math.random();
+      let c;
+      if (pick < 0.5) c = color;
+      else if (pick < 0.8) c = '#ffffff';
+      else c = '#ffec88';
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v,
+        life: t,
+        maxLife: t,
+        size: rand(1.5, big ? 5 : 3.5),
+        color: c,
+        glow: 14,
+        drag: 0.92
+      });
+    }
+    // shockwave ring
+    particles.push({
+      x, y,
+      ring: true,
+      r: 4,
+      maxR: big ? 120 : 60,
+      life: big ? 0.55 : 0.35,
+      maxLife: big ? 0.55 : 0.35,
+      color: color
+    });
+  }
+
+  function spawnHurtBurst(x, y) {
+    for (let i = 0; i < 26; i++) {
+      const a = rand(0, TAU);
+      const v = rand(120, 420);
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * v,
+        vy: Math.sin(a) * v,
+        life: rand(0.3, 0.8),
+        maxLife: 0.8,
+        size: rand(1.5, 4),
+        color: Math.random() < 0.6 ? '#ff4f8a' : '#ffffff',
+        glow: 14,
+        drag: 0.93
+      });
+    }
+    particles.push({
+      x, y, ring: true, r: 4, maxR: 100,
+      life: 0.5, maxLife: 0.5, color: '#ff4f8a'
+    });
+  }
+
+  function spawnDashTrail() {
+    for (let i = 0; i < 2; i++) {
+      particles.push({
+        x: player.x + rand(-6, 6),
+        y: player.y + rand(-6, 6),
+        vx: -player.vx * 0.05 + rand(-30, 30),
+        vy: -player.vy * 0.05 + rand(-30, 30),
+        life: rand(0.2, 0.45),
+        maxLife: 0.45,
+        size: rand(2, 4),
+        color: '#00f0ff',
+        glow: 16,
+        drag: 0.92
+      });
+    }
+  }
+
+  function spawnPickup(x, y, type) {
+    pickups.push({
+      x, y,
+      vx: rand(-50, 50),
+      vy: rand(-100, -40),
+      r: type === 'hp' ? 9 : 7,
+      type,
+      life: 8,
+      bob: rand(0, TAU)
+    });
+  }
+
+  // ====================================================================
+  // UPDATE
+  // ====================================================================
+  function updatePlayer(dt) {
+    // Input
+    let dx = 0, dy = 0;
+    if (keys['w'] || keys['arrowup']) dy -= 1;
+    if (keys['s'] || keys['arrowdown']) dy += 1;
+    if (keys['a'] || keys['arrowleft']) dx -= 1;
+    if (keys['d'] || keys['arrowright']) dx += 1;
+    if (dx !== 0 || dy !== 0) {
+      const m = Math.hypot(dx, dy);
+      dx /= m; dy /= m;
+    }
+    player.moveDir.x = dx;
+    player.moveDir.y = dy;
+
+    if (keys['shift']) requestDash();
+
+    const accel = 1800;
+    const maxSpeed = 320;
+
+    if (player.dashTime > 0) {
+      player.dashTime -= dt;
+      spawnDashTrail();
+    } else {
+      // Normal movement
+      player.vx += dx * accel * dt;
+      player.vy += dy * accel * dt;
+      // Cap speed
+      const sp = Math.hypot(player.vx, player.vy);
+      if (sp > maxSpeed) {
+        player.vx = (player.vx / sp) * maxSpeed;
+        player.vy = (player.vy / sp) * maxSpeed;
+      }
+      // Friction
+      player.vx *= Math.pow(0.0015, dt);
+      player.vy *= Math.pow(0.0015, dt);
+    }
+
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+
+    // Bounds
+    const m = player.r;
+    if (player.x < m) { player.x = m; player.vx = Math.abs(player.vx) * 0.3; }
+    if (player.x > W - m) { player.x = W - m; player.vx = -Math.abs(player.vx) * 0.3; }
+    if (player.y < m) { player.y = m; player.vy = Math.abs(player.vy) * 0.3; }
+    if (player.y > H - m) { player.y = H - m; player.vy = -Math.abs(player.vy) * 0.3; }
+
+    // Aim
+    player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+
+    // Trail
+    player.trail.push({ x: player.x, y: player.y, life: 0.25 });
+    if (player.trail.length > 24) player.trail.shift();
+    for (let i = 0; i < player.trail.length; i++) player.trail[i].life -= dt;
+    while (player.trail.length && player.trail[0].life <= 0) player.trail.shift();
+
+    // Cooldowns
+    player.fireCooldown -= dt;
+    player.dashCooldown = Math.max(0, player.dashCooldown - dt);
+    player.iframes = Math.max(0, player.iframes - dt);
+    player.hurtFlash = Math.max(0, player.hurtFlash - dt);
+
+    // Fire
+    if (mouse.down && player.fireCooldown <= 0) {
+      fireBullet();
+      player.fireCooldown = 0.11;
+    }
+  }
+
+  function updateBullets(dt) {
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      b.trail.push({ x: b.x, y: b.y });
+      if (b.trail.length > 8) b.trail.shift();
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.life -= dt;
+      if (b.life <= 0 || b.x < -50 || b.x > W + 50 || b.y < -50 || b.y > H + 50) {
+        bullets.splice(i, 1);
+        continue;
+      }
+      // Collide with enemies
+      for (let j = enemies.length - 1; j >= 0; j--) {
+        const e = enemies[j];
+        if (e.spawnGlow > 0.7) continue;
+        const dx = e.x - b.x, dy = e.y - b.y;
+        if (dx * dx + dy * dy < (e.r + 3) * (e.r + 3)) {
+          // Hit
+          e.hp -= 1;
+          e.hurtFlash = 0.12;
+          const bang = Math.atan2(b.vy, b.vx);
+          e.knockX += Math.cos(bang) * 220;
+          e.knockY += Math.sin(bang) * 220;
+          spawnImpact(b.x, b.y, bang);
+          bullets.splice(i, 1);
+          addShake(2);
+          if (e.hp <= 0) {
+            killEnemy(e, j, bang);
+          } else {
+            sfxHit();
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  function killEnemy(e, idx, bang) {
+    const big = e.type === 'tank';
+    spawnDeath(e.x, e.y, e.color, big);
+    sfxKill(big);
+    addShake(big ? 14 : 7);
+    addHitstop(big ? 0.08 : 0.045);
+    combo++;
+    comboTimer = 2.4;
+    const mult = 1 + Math.floor(combo / 5) * 0.5;
+    score += Math.floor(e.score * mult);
+    // pickup drop
+    if (Math.random() < (e.type === 'tank' ? 0.65 : (e.type === 'shooter' ? 0.35 : 0.22))) {
+      const t = (Math.random() < 0.22 || (e.type === 'tank' && Math.random() < 0.6)) ? 'hp' : 'score';
+      spawnPickup(e.x, e.y, t);
+    }
+    enemies.splice(idx, 1);
+  }
+
+  function updateEnemies(dt) {
+    for (let i = enemies.length - 1; i >= 0; i--) {
+      const e = enemies[i];
+      e.hurtFlash = Math.max(0, e.hurtFlash - dt);
+      e.spawnGlow = Math.max(0, e.spawnGlow - dt * 1.5);
+
+      const dx = player.x - e.x;
+      const dy = player.y - e.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const nx = dx / d, ny = dy / d;
+
+      if (e.type === 'grunt' || e.type === 'speeder' || e.type === 'tank') {
+        e.vx = nx * e.speed;
+        e.vy = ny * e.speed;
+        if (e.type === 'speeder') {
+          e.angle = Math.atan2(ny, nx);
+        }
+        if (e.type === 'tank') {
+          e.angle += dt * 1.2;
+        }
+      } else if (e.type === 'shooter') {
+        // keep distance
+        let desired = e.keepDist;
+        if (d > desired + 40) {
+          e.vx = nx * e.speed;
+          e.vy = ny * e.speed;
+        } else if (d < desired - 40) {
+          e.vx = -nx * e.speed;
+          e.vy = -ny * e.speed;
+        } else {
+          // strafe
+          e.vx = -ny * e.speed * 0.8;
+          e.vy = nx * e.speed * 0.8;
+        }
+        e.angle = Math.atan2(ny, nx);
+        e.fireTimer -= dt;
+        if (e.fireTimer <= 0 && e.spawnGlow < 0.5) {
+          e.fireTimer = rand(1.4, 2.2);
+          const sp = 290;
+          enemyBullets.push({
+            x: e.x + nx * (e.r + 4),
+            y: e.y + ny * (e.r + 4),
+            vx: nx * sp,
+            vy: ny * sp,
+            life: 2.5,
+            r: 5,
+            color: '#c08bff'
+          });
+          sfxEnemyShoot();
+        }
+      }
+
+      // Apply knockback
+      e.x += (e.vx + e.knockX) * dt;
+      e.y += (e.vy + e.knockY) * dt;
+      e.knockX *= Math.pow(0.001, dt);
+      e.knockY *= Math.pow(0.001, dt);
+
+      // Collision with player
+      if (player.iframes <= 0 && e.spawnGlow < 0.5) {
+        const pd = dist(e, player);
+        if (pd < e.r + player.r) {
+          damagePlayer(e.dmg);
+          // bounce
+          const ang = Math.atan2(player.y - e.y, player.x - e.x);
+          player.vx += Math.cos(ang) * 380;
+          player.vy += Math.sin(ang) * 380;
+          e.knockX -= Math.cos(ang) * 300;
+          e.knockY -= Math.sin(ang) * 300;
+        }
+      }
+    }
+  }
+
+  function updateEnemyBullets(dt) {
+    for (let i = enemyBullets.length - 1; i >= 0; i--) {
+      const b = enemyBullets[i];
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.life -= dt;
+      if (b.life <= 0 || b.x < -50 || b.x > W + 50 || b.y < -50 || b.y > H + 50) {
+        enemyBullets.splice(i, 1);
+        continue;
+      }
+      if (player.iframes <= 0) {
+        const dx = player.x - b.x, dy = player.y - b.y;
+        if (dx * dx + dy * dy < (player.r + b.r) * (player.r + b.r)) {
+          damagePlayer(1);
+          enemyBullets.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  function damagePlayer(amt) {
+    if (player.iframes > 0) return;
+    player.hp -= amt;
+    player.iframes = 1.0;
+    player.hurtFlash = 0.4;
+    combo = 0;
+    comboTimer = 0;
+    addShake(20);
+    addHitstop(0.1);
+    spawnHurtBurst(player.x, player.y);
+    sfxHurt();
+    if (player.hp <= 0) {
+      player.hp = 0;
+      gameState = STATE.GAMEOVER;
+      gameOverTime = 0;
+      // big death burst
+      for (let i = 0; i < 60; i++) {
+        const a = rand(0, TAU);
+        const v = rand(120, 600);
+        particles.push({
+          x: player.x, y: player.y,
+          vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+          life: rand(0.6, 1.4), maxLife: 1.4,
+          size: rand(2, 5),
+          color: Math.random() < 0.5 ? '#00f0ff' : '#ffffff',
+          glow: 18, drag: 0.94
+        });
+      }
+      particles.push({
+        x: player.x, y: player.y, ring: true,
+        r: 4, maxR: 240, life: 0.9, maxLife: 0.9, color: '#00f0ff'
+      });
+      addShake(35);
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      if (p.ring) {
+        const k = 1 - p.life / p.maxLife;
+        p.r = lerp(4, p.maxR, k);
+      } else {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        const drag = p.drag != null ? p.drag : 0.96;
+        p.vx *= Math.pow(drag, dt * 60);
+        p.vy *= Math.pow(drag, dt * 60);
+      }
+    }
+  }
+
+  function updatePickups(dt) {
+    for (let i = pickups.length - 1; i >= 0; i--) {
+      const p = pickups[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= Math.pow(0.6, dt);
+      p.vy *= Math.pow(0.6, dt);
+      p.vy += 200 * dt;
+      // ground (lazy: clamp to screen)
+      if (p.y > H - 20) { p.y = H - 20; p.vy = -Math.abs(p.vy) * 0.4; p.vx *= 0.7; }
+      if (p.x < 10) { p.x = 10; p.vx = Math.abs(p.vx) * 0.4; }
+      if (p.x > W - 10) { p.x = W - 10; p.vx = -Math.abs(p.vx) * 0.4; }
+      p.life -= dt;
+      p.bob += dt * 4;
+      // magnet
+      const dx = player.x - p.x;
+      const dy = player.y - p.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 120) {
+        p.vx += (dx / d) * 700 * dt;
+        p.vy += (dy / d) * 700 * dt;
+      }
+      if (d < player.r + p.r) {
+        if (p.type === 'hp') {
+          if (player.hp < player.maxHp) player.hp = Math.min(player.maxHp, player.hp + 1);
+          score += 5;
+        } else {
+          score += 25;
+        }
+        sfxPickup();
+        // sparkle
+        for (let k = 0; k < 10; k++) {
+          const a = rand(0, TAU);
+          const v = rand(80, 220);
+          particles.push({
+            x: p.x, y: p.y,
+            vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+            life: rand(0.2, 0.4), maxLife: 0.4,
+            size: rand(1.5, 3),
+            color: p.type === 'hp' ? '#00f0ff' : '#ffe04a',
+            glow: 12
+          });
+        }
+        pickups.splice(i, 1);
+        continue;
+      }
+      if (p.life <= 0) pickups.splice(i, 1);
+    }
+  }
+
+  function updateWaves(dt) {
+    if (waveAnnounceTimer > 0) waveAnnounceTimer -= dt;
+    if (comboTimer > 0) {
+      comboTimer -= dt;
+      if (comboTimer <= 0) combo = 0;
+    }
+    // smooth score
+    displayScore = lerp(displayScore, score, Math.min(1, dt * 6));
+
+    if (!waveActive) {
+      betweenWaveTimer -= dt;
+      if (betweenWaveTimer <= 0) startWave(wave + 1);
+      return;
+    }
+    // spawn from queue
+    while (spawnQueue.length && spawnQueue[0].t <= frameTime - waveStartTime) {
+      const it = spawnQueue.shift();
+      enemies.push(spawnEnemy(it.type));
+    }
+    if (spawnQueue.length === 0 && enemies.length === 0) {
+      waveActive = false;
+      betweenWaveTimer = 2.2;
+    }
+  }
+
+  function updateStars(dt) {
+    for (let i = 0; i < stars.length; i++) {
+      const s = stars[i];
+      s.x -= player.vx * dt * s.z * 0.04;
+      s.y -= player.vy * dt * s.z * 0.04;
+      if (s.x < 0) s.x += W;
+      if (s.x > W) s.x -= W;
+      if (s.y < 0) s.y += H;
+      if (s.y > H) s.y -= H;
+    }
+  }
+
+  let waveStartTime = 0;
+
+  // ====================================================================
+  // DRAW
+  // ====================================================================
+  function drawBackground(dt) {
+    // motion-blur overlay
+    ctx.fillStyle = 'rgba(5, 0, 18, 0.35)';
+    ctx.fillRect(0, 0, W, H);
+
+    // base gradient
+    const grad = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.7);
+    grad.addColorStop(0, 'rgba(40, 0, 60, 0.15)');
+    grad.addColorStop(1, 'rgba(2, 0, 12, 0.25)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // grid
+    ctx.save();
+    ctx.strokeStyle = 'rgba(80, 40, 160, 0.18)';
+    ctx.lineWidth = 1;
+    const grid = 60;
+    const ox = (player ? -player.x * 0.04 : 0) % grid;
+    const oy = (player ? -player.y * 0.04 : 0) % grid;
+    ctx.beginPath();
+    for (let x = ox; x < W; x += grid) {
+      ctx.moveTo(x, 0); ctx.lineTo(x, H);
+    }
+    for (let y = oy; y < H; y += grid) {
+      ctx.moveTo(0, y); ctx.lineTo(W, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // stars
+    for (let i = 0; i < stars.length; i++) {
+      const s = stars[i];
+      ctx.save();
+      ctx.shadowBlur = 8;
+      ctx.shadowColor = s.hue === 190 ? '#00d8ff' : '#ff66ff';
+      ctx.fillStyle = s.hue === 190 ? '#9ff0ff' : '#ffb3ff';
+      ctx.globalAlpha = 0.4 + s.z * 0.5;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.size * s.z, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // arena border glow
+    ctx.save();
+    ctx.shadowBlur = 24;
+    ctx.shadowColor = '#7028ff';
+    ctx.strokeStyle = 'rgba(140, 80, 255, 0.4)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(4, 4, W - 8, H - 8);
+    ctx.restore();
+  }
+
+  function drawPlayer() {
+    if (!player) return;
+
+    // Trail
+    ctx.save();
+    for (let i = 0; i < player.trail.length; i++) {
+      const t = player.trail[i];
+      const a = Math.max(0, t.life / 0.25);
+      ctx.shadowBlur = 18 * a;
+      ctx.shadowColor = '#00f0ff';
+      ctx.fillStyle = 'rgba(0, 240, 255,' + (a * 0.4) + ')';
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, player.r * a * 0.8, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Body
+    ctx.save();
+    const flicker = player.iframes > 0 ? (Math.floor(frameTime * 30) % 2 === 0 ? 0.4 : 1) : 1;
+    ctx.globalAlpha = flicker;
+
+    // outer aura
+    ctx.shadowBlur = 30;
+    ctx.shadowColor = '#00f0ff';
+    ctx.fillStyle = '#00f0ff';
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r, 0, TAU);
+    ctx.fill();
+
+    // inner core
+    ctx.shadowBlur = 18;
+    ctx.shadowColor = '#ffffff';
+    ctx.fillStyle = '#e0ffff';
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r * 0.5, 0, TAU);
+    ctx.fill();
+
+    // hurt flash
+    if (player.hurtFlash > 0) {
+      ctx.globalAlpha = player.hurtFlash / 0.4;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(player.x, player.y, player.r + 4, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Aim indicator / gun barrel
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.rotate(player.angle);
+    ctx.shadowBlur = 16;
+    ctx.shadowColor = '#00f0ff';
+    ctx.fillStyle = '#a0f8ff';
+    ctx.fillRect(player.r - 2, -3, 12, 6);
+    // little tip
+    ctx.shadowBlur = 22;
+    ctx.shadowColor = '#ffffff';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(player.r + 8, -2, 4, 4);
+    ctx.restore();
+  }
+
+  function drawEnemy(e) {
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    const baseColor = e.hurtFlash > 0 ? '#ffffff' : e.color;
+    ctx.shadowBlur = 22 + (e.hurtFlash > 0 ? 24 : 0);
+    ctx.shadowColor = e.color;
+    ctx.fillStyle = baseColor;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+
+    // spawn glow ring
+    if (e.spawnGlow > 0) {
+      ctx.save();
+      ctx.shadowBlur = 24;
+      ctx.shadowColor = e.color;
+      ctx.strokeStyle = 'rgba(255,255,255,' + e.spawnGlow + ')';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r + 10 * e.spawnGlow, 0, TAU);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (e.type === 'grunt') {
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r, 0, TAU);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r * 0.35, 0, TAU);
+      ctx.fill();
+    } else if (e.type === 'speeder') {
+      ctx.rotate(e.angle);
+      ctx.beginPath();
+      ctx.moveTo(e.r, 0);
+      ctx.lineTo(-e.r * 0.7, e.r * 0.8);
+      ctx.lineTo(-e.r * 0.4, 0);
+      ctx.lineTo(-e.r * 0.7, -e.r * 0.8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (e.type === 'tank') {
+      ctx.rotate(e.angle);
+      ctx.beginPath();
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * TAU;
+        const x = Math.cos(a) * e.r;
+        const y = Math.sin(a) * e.r;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#400020';
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r * 0.4, 0, TAU);
+      ctx.fill();
+    } else if (e.type === 'shooter') {
+      ctx.rotate(e.angle + Math.PI / 4);
+      ctx.beginPath();
+      ctx.moveTo(0, -e.r);
+      ctx.lineTo(e.r, 0);
+      ctx.lineTo(0, e.r);
+      ctx.lineTo(-e.r, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 0, e.r * 0.25, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // HP bar (tank)
+    if (e.type === 'tank' && e.hp < e.maxHp) {
+      ctx.save();
+      const w = 50, h = 5;
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(e.x - w / 2, e.y - e.r - 14, w, h);
+      ctx.shadowBlur = 8;
+      ctx.shadowColor = '#ff40d0';
+      ctx.fillStyle = '#ff40d0';
+      ctx.fillRect(e.x - w / 2, e.y - e.r - 14, w * (e.hp / e.maxHp), h);
+      ctx.restore();
+    }
+  }
+
+  function drawBullets() {
+    for (let i = 0; i < bullets.length; i++) {
+      const b = bullets[i];
+      // trail
+      ctx.save();
+      ctx.shadowBlur = 16;
+      ctx.shadowColor = '#ffe04a';
+      ctx.strokeStyle = 'rgba(255,224,74,0.7)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      for (let j = 0; j < b.trail.length; j++) {
+        const t = b.trail[j];
+        if (j === 0) ctx.moveTo(t.x, t.y); else ctx.lineTo(t.x, t.y);
+      }
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      // bullet head
+      ctx.shadowBlur = 22;
+      ctx.fillStyle = '#fff8b0';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 4, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawEnemyBullets() {
+    for (let i = 0; i < enemyBullets.length; i++) {
+      const b = enemyBullets[i];
+      ctx.save();
+      ctx.shadowBlur = 18;
+      ctx.shadowColor = b.color;
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r * 0.4, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawParticles() {
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      if (p.ring) {
+        const a = p.life / p.maxLife;
+        ctx.save();
+        ctx.shadowBlur = 24;
+        ctx.shadowColor = p.color;
+        ctx.strokeStyle = p.color;
+        ctx.globalAlpha = a;
+        ctx.lineWidth = 3 * a;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, TAU);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        const a = Math.max(0, p.life / p.maxLife);
+        ctx.save();
+        ctx.shadowBlur = p.glow || 10;
+        ctx.shadowColor = p.color;
+        ctx.fillStyle = p.color;
+        ctx.globalAlpha = a;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, (p.size || 2) * a, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawPickups() {
+    for (let i = 0; i < pickups.length; i++) {
+      const p = pickups[i];
+      ctx.save();
+      const fade = p.life < 2 ? (Math.floor(frameTime * 8) % 2 === 0 ? 0.3 : 1) : 1;
+      ctx.globalAlpha = fade;
+      const pulse = 1 + Math.sin(p.bob) * 0.15;
+      ctx.translate(p.x, p.y);
+      if (p.type === 'hp') {
+        ctx.shadowBlur = 22;
+        ctx.shadowColor = '#00f0ff';
+        ctx.fillStyle = '#00f0ff';
+        // heart
+        const r = p.r * pulse;
+        ctx.beginPath();
+        ctx.moveTo(0, r * 0.4);
+        ctx.bezierCurveTo(r, -r * 0.5, r * 0.5, -r, 0, -r * 0.3);
+        ctx.bezierCurveTo(-r * 0.5, -r, -r, -r * 0.5, 0, r * 0.4);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-r * 0.25, -r * 0.4, r * 0.18, 0, TAU);
+        ctx.fill();
+      } else {
+        ctx.shadowBlur = 20;
+        ctx.shadowColor = '#ffe04a';
+        ctx.fillStyle = '#ffe04a';
+        const r = p.r * pulse;
+        ctx.beginPath();
+        for (let k = 0; k < 5; k++) {
+          const a = -Math.PI / 2 + (k / 5) * TAU;
+          ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+          const a2 = a + Math.PI / 5;
+          ctx.lineTo(Math.cos(a2) * r * 0.45, Math.sin(a2) * r * 0.45);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // ====================================================================
+  // HUD
+  // ====================================================================
+  function drawHUD() {
+    ctx.save();
+    // top-left: score + wave
+    ctx.shadowBlur = 12;
+    ctx.shadowColor = '#00f0ff';
+    ctx.fillStyle = '#e0f8ff';
+    ctx.font = 'bold 28px "Courier New", monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('SCORE  ' + Math.floor(displayScore).toString().padStart(6, '0'), 24, 22);
+    ctx.shadowColor = '#ff66ff';
+    ctx.font = 'bold 18px "Courier New", monospace';
+    ctx.fillStyle = '#ffb0ff';
+    ctx.fillText('WAVE  ' + wave, 24, 58);
+
+    // bottom-left: hp hearts
+    const hx = 24, hy = H - 56;
+    for (let i = 0; i < player.maxHp; i++) {
+      ctx.save();
+      ctx.translate(hx + i * 34, hy);
+      const filled = i < player.hp;
+      ctx.shadowBlur = filled ? 18 : 4;
+      ctx.shadowColor = '#00f0ff';
+      ctx.fillStyle = filled ? '#00f0ff' : 'rgba(0,240,255,0.15)';
+      const r = 11;
+      ctx.beginPath();
+      ctx.moveTo(0, r * 0.4);
+      ctx.bezierCurveTo(r, -r * 0.5, r * 0.5, -r, 0, -r * 0.3);
+      ctx.bezierCurveTo(-r * 0.5, -r, -r, -r * 0.5, 0, r * 0.4);
+      ctx.fill();
+      if (filled) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // dash cooldown ring (next to hearts)
+    const dcx = hx + player.maxHp * 34 + 24;
+    const dcy = hy - 4;
+    ctx.save();
+    ctx.translate(dcx, dcy);
+    ctx.shadowBlur = 16;
+    ctx.shadowColor = '#ff66ff';
+    ctx.strokeStyle = 'rgba(255,102,255,0.25)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 14, 0, TAU);
+    ctx.stroke();
+    const ready = player.dashCooldown <= 0;
+    const k = 1 - player.dashCooldown / 0.7;
+    ctx.strokeStyle = ready ? '#ff66ff' : '#a040c0';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 14, -Math.PI / 2, -Math.PI / 2 + TAU * k);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = ready ? '#ffffff' : '#a040c0';
+    ctx.font = 'bold 11px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('DASH', 0, 0);
+    ctx.restore();
+
+    // center-right: combo
+    if (combo > 1) {
+      const cx = W - 60;
+      const cy = H / 2;
+      const grow = 28 + Math.min(combo * 3, 60);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.shadowBlur = 22;
+      ctx.shadowColor = '#ffe04a';
+      ctx.fillStyle = '#ffec88';
+      ctx.font = 'bold ' + grow + 'px "Courier New", monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      const wob = Math.sin(frameTime * 18) * 0.05;
+      ctx.rotate(wob);
+      ctx.fillText('x' + combo, 0, 0);
+      ctx.font = 'bold 14px "Courier New", monospace';
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = '#fff8b0';
+      ctx.fillText('COMBO', 0, grow * 0.7);
+      // combo timer bar
+      ctx.shadowBlur = 0;
+      const barW = 90;
+      ctx.fillStyle = 'rgba(255,224,74,0.2)';
+      ctx.fillRect(-barW, grow * 0.95, barW, 4);
+      ctx.fillStyle = '#ffe04a';
+      ctx.fillRect(-barW, grow * 0.95, barW * (comboTimer / 2.4), 4);
+      ctx.restore();
+    }
+
+    // wave announce
+    if (waveAnnounceTimer > 0) {
+      const a = waveAnnounceTimer > 1.5 ? 1 : waveAnnounceTimer / 1.5;
+      const slide = waveAnnounceTimer > 2 ? (waveAnnounceTimer - 2) * 400 : 0;
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.shadowBlur = 32;
+      ctx.shadowColor = '#ff66ff';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 64px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(waveAnnounceText, W / 2 + slide, H / 2 - 80);
+      ctx.font = 'bold 16px "Courier New", monospace';
+      ctx.shadowBlur = 14;
+      ctx.fillStyle = '#a0ffff';
+      ctx.fillText('INCOMING', W / 2 + slide, H / 2 - 42);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // ====================================================================
+  // TITLE / GAMEOVER OVERLAYS
+  // ====================================================================
+  function drawTitle(dt) {
+    titleTime += dt;
+    // wipe to a darker tone behind
+    ctx.fillStyle = 'rgba(5, 0, 18, 0.5)';
+    ctx.fillRect(0, 0, W, H);
+
+    const cx = W / 2;
+    const cy = H / 2;
+
+    // Title
+    ctx.save();
+    const pulse = 1 + Math.sin(titleTime * 2.5) * 0.04;
+    ctx.translate(cx, cy - 90);
+    ctx.scale(pulse, pulse);
+    ctx.shadowBlur = 50;
+    ctx.shadowColor = '#ff39d0';
+    ctx.fillStyle = '#ff66ff';
+    ctx.font = 'bold 96px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('NEON STRIKE', 0, 0);
+    ctx.shadowBlur = 30;
+    ctx.shadowColor = '#00f0ff';
+    ctx.fillStyle = '#a0ffff';
+    ctx.fillText('NEON STRIKE', 0, 0);
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('NEON STRIKE', 0, 0);
+    ctx.restore();
+
+    // Subtitle
+    ctx.save();
+    ctx.shadowBlur = 12;
+    ctx.shadowColor = '#ff66ff';
+    ctx.fillStyle = '#ffb0ff';
+    ctx.font = 'bold 18px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('A TWIN-STICK ARENA SHOOTER', cx, cy - 20);
+    ctx.restore();
+
+    // Controls box
+    const lines = [
+      'WASD / ARROWS  -  MOVE',
+      'MOUSE          -  AIM',
+      'LEFT CLICK     -  FIRE',
+      'SHIFT / RIGHT  -  DASH'
+    ];
+    ctx.save();
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = '#00f0ff';
+    ctx.fillStyle = '#9ff0ff';
+    ctx.font = '16px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], cx, cy + 30 + i * 24);
+    }
+    ctx.restore();
+
+    // Start prompt
+    ctx.save();
+    const blink = Math.sin(titleTime * 4) * 0.5 + 0.5;
+    ctx.globalAlpha = 0.4 + blink * 0.6;
+    ctx.shadowBlur = 30;
+    ctx.shadowColor = '#ffe04a';
+    ctx.fillStyle = '#ffec88';
+    ctx.font = 'bold 28px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('CLICK TO START', cx, cy + 170);
+    ctx.restore();
+  }
+
+  function drawGameOver(dt) {
+    gameOverTime += dt;
+    ctx.fillStyle = 'rgba(20, 0, 30, 0.45)';
+    ctx.fillRect(0, 0, W, H);
+
+    const cx = W / 2, cy = H / 2;
+    const a = Math.min(1, gameOverTime * 1.5);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.shadowBlur = 40;
+    ctx.shadowColor = '#ff4080';
+    ctx.fillStyle = '#ff80b0';
+    ctx.font = 'bold 80px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('GAME OVER', cx, cy - 80);
+    ctx.shadowBlur = 18;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('GAME OVER', cx, cy - 80);
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.shadowBlur = 16;
+    ctx.shadowColor = '#00f0ff';
+    ctx.fillStyle = '#a0ffff';
+    ctx.font = 'bold 28px "Courier New", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('FINAL SCORE  ' + Math.floor(score).toString().padStart(6, '0'), cx, cy);
+    ctx.font = 'bold 18px "Courier New", monospace';
+    ctx.shadowColor = '#ff66ff';
+    ctx.fillStyle = '#ffb0ff';
+    ctx.fillText('WAVES SURVIVED: ' + Math.max(0, wave - 1), cx, cy + 36);
+    ctx.restore();
+
+    if (gameOverTime > 0.8) {
+      const blink = Math.sin(gameOverTime * 4) * 0.5 + 0.5;
+      ctx.save();
+      ctx.globalAlpha = 0.4 + blink * 0.6;
+      ctx.shadowBlur = 30;
+      ctx.shadowColor = '#ffe04a';
+      ctx.fillStyle = '#ffec88';
+      ctx.font = 'bold 24px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('CLICK TO RESTART', cx, cy + 110);
+      ctx.restore();
+    }
+  }
+
+  // ====================================================================
+  // MAIN LOOP
+  // ====================================================================
+  let last = performance.now();
+  function frame(now) {
+    let dt = (now - last) / 1000;
+    last = now;
+    if (dt > 1 / 20) dt = 1 / 20;
+    frameTime += dt;
+
+    // Hitstop: pause sim but still render
+    let simDt = dt;
+    if (hitstop > 0) {
+      hitstop -= dt;
+      simDt = 0;
+    }
+
+    // Shake decay
+    shake *= Math.pow(0.001, dt);
+    if (shake < 0.01) shake = 0;
+    shakeX = (Math.random() * 2 - 1) * shake;
+    shakeY = (Math.random() * 2 - 1) * shake;
+
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+
+    if (gameState === STATE.TITLE) {
+      // light update for stars only
+      if (!stars || stars.length === 0) {
+        stars = [];
+        for (let i = 0; i < 120; i++) {
+          stars.push({
+            x: Math.random() * W, y: Math.random() * H,
+            z: Math.random() * 0.7 + 0.3,
+            size: Math.random() * 1.4 + 0.4,
+            hue: Math.random() < 0.5 ? 190 : 300
+          });
+        }
+      }
+      drawBackground(dt);
+      drawTitle(dt);
+    } else {
+      // Update
+      if (simDt > 0) {
+        if (gameState === STATE.PLAYING) {
+          updatePlayer(simDt);
+          if (waveActive) {
+            // track wave time relative
+          }
+          updateWaves(simDt);
+          updateBullets(simDt);
+          updateEnemies(simDt);
+          updateEnemyBullets(simDt);
+          updatePickups(simDt);
+        }
+        updateParticles(simDt);
+        updateStars(simDt);
+      }
+
+      // Draw
+      drawBackground(dt);
+      drawPickups();
+      drawEnemyBullets();
+      // Render enemies (behind player)
+      for (let i = 0; i < enemies.length; i++) drawEnemy(enemies[i]);
+      drawBullets();
+      if (player.hp > 0) drawPlayer();
+      drawParticles();
+      drawHUD();
+
+      if (gameState === STATE.GAMEOVER) {
+        drawGameOver(dt);
+      }
+    }
+
+    ctx.restore();
+
+    requestAnimationFrame(frame);
+  }
+
+  // Wave timing: store start time inside updateWaves
+  // Patch: use frameTime - waveStartTime by tracking it in startWave
+  const _origStartWave = startWave;
+  startWave = function(n) {
+    waveStartTime = frameTime;
+    _origStartWave(n);
+  };
+
+  // ====================================================================
+  // INIT
+  // ====================================================================
+  resetGame();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
